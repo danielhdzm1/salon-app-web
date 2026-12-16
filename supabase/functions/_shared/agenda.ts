@@ -69,6 +69,8 @@ export interface Regla {
   diasSemana: number[] | null;
   horaDesde: string | null; // "HH:MM"
   horaHasta: string | null; // última hora para empezar
+  vigenteDesde?: string | null; // "YYYY-MM-DD"; vacío = siempre
+  vigenteHasta?: string | null;
 }
 
 export interface ConfigSalon {
@@ -278,7 +280,9 @@ export function buscarHorarios(config: ConfigSalon, citas: Cita[], solicitud: So
     const duraciones = [...new Set([se.duracionMinutos, se.duracionMinima ?? se.duracionMinutos])];
 
     // ----- Reglas extra del salón -----
-    const reglas = (config.reglas ?? []).filter((r) => r.estilistaId === null || r.estilistaId === estilista.id);
+    const reglas = (config.reglas ?? []).filter((r) =>
+      (r.estilistaId === null || r.estilistaId === estilista.id) &&
+      (!r.vigenteDesde || solicitud.fecha >= r.vigenteDesde) && (!r.vigenteHasta || solicitud.fecha <= r.vigenteHasta));
     const diaSemana = diaDeSemana(solicitud.fecha);
 
     // Máximo de citas por día
@@ -377,6 +381,13 @@ export function horarioDisponible(
 
 /** Explica una regla en palabras (para el agente y para el asistente del salón). */
 export function describirRegla(r: Regla, servicio?: string, estilista?: string): string {
+  const texto = describirReglaSola(r, servicio, estilista);
+  const vig = r.vigenteDesde && r.vigenteHasta ? ` (del ${r.vigenteDesde} al ${r.vigenteHasta})`
+    : r.vigenteDesde ? ` (desde el ${r.vigenteDesde})` : r.vigenteHasta ? ` (hasta el ${r.vigenteHasta})` : "";
+  return vig ? texto.replace(/\.$/, `${vig}.`) : texto;
+}
+
+function describirReglaSola(r: Regla, servicio?: string, estilista?: string): string {
   const DIAS = ["domingos", "lunes", "martes", "miércoles", "jueves", "viernes", "sábados"];
   const hh = (h: string | null) => h?.slice(0, 5);
   const quien = estilista ? ` con ${estilista}` : "";

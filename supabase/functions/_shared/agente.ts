@@ -174,7 +174,11 @@ ${salon.mostrar_estilistas
 - Nunca escribas nombres de herramientas ni datos técnicos en tus mensajes. Para hacer algo, usa la herramienta.
 - Nunca le hables a la clienta del sistema, de las herramientas ni de cómo hiciste cambios anteriores. No te disculpes por procesos internos; solo ayúdala con lo que pide ahora.
 - Si lo que pide la clienta parece contradecirse, pregúntale antes de hacer cualquier cambio.
-- Si la clienta manda una foto o un PDF, revísalo. Si es un comprobante de pago, no lo des por bueno tú: usa consultar_personal con los datos que veas (monto, fecha, banco, nombre) para que el personal lo confirme.
+${salon.anticipo_monto && salon.dias_limite_anticipo ? `- ANTICIPO: aparta la cita con crear_cita en cuanto tengas servicio, día, hora y nombre; NO esperes el anticipo ni el comprobante para agendar. Después, según lo que regrese crear_cita:
+  · anticipo "pendiente": dile que su lugar quedó apartado, dale los datos para el anticipo y la fecha límite (pagar_antes_de), y avísale que si no se recibe para entonces el horario se libera.
+  · anticipo "no_se_pide" (la cita es en menos de ${salon.dias_limite_anticipo} días): dile que no necesita anticipo y pídele que, si no puede venir, avise lo antes posible.
+  Cuando mande su comprobante, consúltalo con el personal como siempre; la cita ya está apartada, no la vuelvas a crear.
+` : ""}- Si la clienta manda una foto o un PDF, revísalo. Si es un comprobante de pago, no lo des por bueno tú: usa consultar_personal con los datos que veas (monto, fecha, banco, nombre) para que el personal lo confirme.
 - Los mensajes que empiezan con "[Nota de voz]" son audios de la clienta ya pasados a texto. Respóndelos normal, por escrito, sin mencionar la transcripción. Si la transcripción tiene una palabra rara o algo no cuadra (un servicio o una hora que no existe), pregunta para confirmar en vez de adivinar. Si dice que no se pudo escuchar, pídele amablemente que lo repita o lo escriba.
 - Si la clienta manda la foto de un diseño: si ya sabes qué servicio quiere (o lo dice junto con la foto) y en la lista hay un precio "con diseño" o que aplica a diseños de ese servicio, dale ese precio directo y sigue con los horarios, sin consultar. Usa consultar_personal con incluir_foto: true solo si no hay un precio que aplique, si el diseño parece algo fuera de lo normal (por ejemplo, otro servicio) o si la clienta pregunta algo que el precio no responde.`;
 }
@@ -271,13 +275,30 @@ export async function crearCitaInterna(
   }, d.hora);
   if (!inicio) return { ok: false as const, motivo: "Ese horario no está disponible. Vuelve a buscar horarios." };
   const [servicio] = await leer(c.db.from("servicios").select("precio").eq("id", d.servicioId));
+  // Anticipo: la cita se aparta ya; si faltan pocos días, no se pide
+  const [salon] = await leer(c.db.from("salones").select("anticipo_monto, dias_limite_anticipo, zona_horaria").eq("id", c.salonId));
+  let anticipo: Record<string, unknown> = {};
+  let campos: Record<string, unknown> = {};
+  if (d.creadaPor === "agente" && salon?.anticipo_monto && salon.dias_limite_anticipo) {
+    const limite = new Date(new Date(inicio.iso).getTime() - salon.dias_limite_anticipo * 86_400_000);
+    if (limite.getTime() <= c.ahora.getTime()) {
+      campos = { anticipo: "no_aplica" };
+      anticipo = { anticipo: "no_se_pide" };
+    } else {
+      campos = { anticipo: "sin_pagar", anticipo_limite: limite.toISOString() };
+      anticipo = {
+        anticipo: "pendiente", monto: Number(salon.anticipo_monto),
+        pagar_antes_de: `${describirFecha(fechaLocal(limite, salon.zona_horaria)).replace(/ \d{4}$/, "")} a las ${horaLocal(limite.toISOString(), salon.zona_horaria)}`,
+      };
+    }
+  }
   const { data, error } = await c.db.from("citas").insert({
     salon_id: c.salonId, clienta_id: d.clientaId, estilista_id: d.estilistaId, servicio_id: d.servicioId,
-    inicio: inicio.iso, fin: inicio.isoFin, precio_acordado: servicio?.precio ?? null, creada_por: d.creadaPor,
+    inicio: inicio.iso, fin: inicio.isoFin, precio_acordado: servicio?.precio ?? null, creada_por: d.creadaPor, ...campos,
   }).select("id").single();
   if (error) return { ok: false as const, motivo: "Ese horario ya no está disponible. Vuelve a buscar horarios." };
   await copiarACalendario(c, data.id);
-  return { ok: true as const, cita_id: data.id as string, fecha: d.fecha, hora: d.hora, duracion_minutos: inicio.duracionMinutos };
+  return { ok: true as const, cita_id: data.id as string, fecha: d.fecha, hora: d.hora, duracion_minutos: inicio.duracionMinutos, ...anticipo };
 }
 
 /** Mueve una cita (día, hora o estilista) revisando con el motor, sin que estorbe consigo misma. */
@@ -323,7 +344,7 @@ export const HERRAMIENTAS = [
   },
   {
     name: "crear_cita",
-    description: "Agenda una cita. Úsala solo después de que la clienta confirmó servicio, estilista, día y hora.",
+    description: "Agenda (aparta) una cita. Úsala en cuanto la clienta confirmó servicio, día y hora y sabes su nombre; no esperes el anticipo. Regresa si se pide anticipo y para cuándo.",
     input_schema: {
       type: "object",
       properties: {
@@ -427,7 +448,7 @@ export async function ejecutarHerramienta(nombre: string, entrada: any, ctx: Con
       // Todas las horas en que puede empezar con alguna estilista, juntas en rangos
       const minutosInicio = [...new Set(opciones.flatMap((o) => o.inicios.map((i) => aMinutos(i.hora))))].sort((a, b) => a - b);
       const horariosDelDia = agruparEnVentanas(minutosInicio, config.intervaloMinutos)
-        .map((v) => (v.desde === v.hasta ? `a las ${hora12(v.desde)}` : `de ${hora12(v.desde)} a ${hora12(v.hasta)}`));
+        .map((v) => (v.desde === v.hasta ? `a las ${horaDoce(v.desde)}` : `de ${horaDoce(v.desde)} a ${horaDoce(v.hasta)}`));
       return {
         fecha: entrada.fecha,
         disponible: true,
@@ -677,7 +698,7 @@ export function conAdjunto(historial: MensajeClaude[], bloque: any): MensajeClau
 /** Nota que se agrega a los resultados viejos que se guardaron recortados. */
 export const RECORTADO = "[Este resultado no se guardó completo en el historial. Cuando usaste la herramienta lo viste completo, así que lo que contestaste en ese momento era correcto. Si ahora necesitas esos datos, vuelve a llamar la herramienta: siempre regresa todo completo.]";
 /** "13:30" → "1:30 p.m." */
-function hora12(h: string): string {
+function horaDoce(h: string): string {
   const [hh, mm] = h.split(":").map(Number);
   return `${hh % 12 === 0 ? 12 : hh % 12}:${String(mm).padStart(2, "0")} ${hh < 12 ? "a.m." : "p.m."}`;
 }

@@ -242,6 +242,8 @@ export interface Regla {
   diasSemana: number[] | null;
   horaDesde: string | null; // "HH:MM"
   horaHasta: string | null; // última hora para empezar
+  vigenteDesde?: string | null; // "YYYY-MM-DD"; vacío = siempre
+  vigenteHasta?: string | null;
 }
 
 export interface ConfigSalon {
@@ -451,7 +453,9 @@ export function buscarHorarios(config: ConfigSalon, citas: Cita[], solicitud: So
     const duraciones = [...new Set([se.duracionMinutos, se.duracionMinima ?? se.duracionMinutos])];
 
     // ----- Reglas extra del salón -----
-    const reglas = (config.reglas ?? []).filter((r) => r.estilistaId === null || r.estilistaId === estilista.id);
+    const reglas = (config.reglas ?? []).filter((r) =>
+      (r.estilistaId === null || r.estilistaId === estilista.id) &&
+      (!r.vigenteDesde || solicitud.fecha >= r.vigenteDesde) && (!r.vigenteHasta || solicitud.fecha <= r.vigenteHasta));
     const diaSemana = diaDeSemana(solicitud.fecha);
 
     // Máximo de citas por día
@@ -550,6 +554,13 @@ export function horarioDisponible(
 
 /** Explica una regla en palabras (para el agente y para el asistente del salón). */
 export function describirRegla(r: Regla, servicio?: string, estilista?: string): string {
+  const texto = describirReglaSola(r, servicio, estilista);
+  const vig = r.vigenteDesde && r.vigenteHasta ? ` (del ${r.vigenteDesde} al ${r.vigenteHasta})`
+    : r.vigenteDesde ? ` (desde el ${r.vigenteDesde})` : r.vigenteHasta ? ` (hasta el ${r.vigenteHasta})` : "";
+  return vig ? texto.replace(/\.$/, `${vig}.`) : texto;
+}
+
+function describirReglaSola(r: Regla, servicio?: string, estilista?: string): string {
   const DIAS = ["domingos", "lunes", "martes", "miércoles", "jueves", "viernes", "sábados"];
   const hh = (h: string | null) => h?.slice(0, 5);
   const quien = estilista ? ` con ${estilista}` : "";
@@ -660,6 +671,7 @@ export const reglaDeFila = (r: any): Regla => ({
   tipo: r.tipo, estilistaId: r.estilista_id, servicioId: r.servicio_id,
   minutos: r.minutos, cantidad: r.cantidad, diasSemana: r.dias_semana,
   horaDesde: r.hora_desde, horaHasta: r.hora_hasta,
+  vigenteDesde: r.vigente_desde ?? null, vigenteHasta: r.vigente_hasta ?? null,
 });
 
 const sinAcentos = (t: string) => t.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
@@ -712,6 +724,9 @@ async function conCalendario(
         }
         continue;
       }
+      // Evento de alguien que ya no trabaja ahí (ej. "Mia ..."): no ocupa a nadie
+      const deQuien = estilistaDelEvento(ev.titulo, estilistas as { id: string; nombre: string }[]);
+      if (deQuien && estilistas.find((x) => x.id === deQuien)?.activa === false) continue;
       const estilistaId = estilistaDelEvento(ev.titulo, suyas as { id: string; nombre: string }[]);
       // Un evento de todo el día (o de varios días) ocupa cada día completo
       const tramos: { inicio: string; fin: string }[] = [];
@@ -1088,7 +1103,11 @@ ${salon.mostrar_estilistas
 - Nunca escribas nombres de herramientas ni datos técnicos en tus mensajes. Para hacer algo, usa la herramienta.
 - Nunca le hables a la clienta del sistema, de las herramientas ni de cómo hiciste cambios anteriores. No te disculpes por procesos internos; solo ayúdala con lo que pide ahora.
 - Si lo que pide la clienta parece contradecirse, pregúntale antes de hacer cualquier cambio.
-- Si la clienta manda una foto o un PDF, revísalo. Si es un comprobante de pago, no lo des por bueno tú: usa consultar_personal con los datos que veas (monto, fecha, banco, nombre) para que el personal lo confirme.
+${salon.anticipo_monto && salon.dias_limite_anticipo ? `- ANTICIPO: aparta la cita con crear_cita en cuanto tengas servicio, día, hora y nombre; NO esperes el anticipo ni el comprobante para agendar. Después, según lo que regrese crear_cita:
+  · anticipo "pendiente": dile que su lugar quedó apartado, dale los datos para el anticipo y la fecha límite (pagar_antes_de), y avísale que si no se recibe para entonces el horario se libera.
+  · anticipo "no_se_pide" (la cita es en menos de ${salon.dias_limite_anticipo} días): dile que no necesita anticipo y pídele que, si no puede venir, avise lo antes posible.
+  Cuando mande su comprobante, consúltalo con el personal como siempre; la cita ya está apartada, no la vuelvas a crear.
+` : ""}- Si la clienta manda una foto o un PDF, revísalo. Si es un comprobante de pago, no lo des por bueno tú: usa consultar_personal con los datos que veas (monto, fecha, banco, nombre) para que el personal lo confirme.
 - Los mensajes que empiezan con "[Nota de voz]" son audios de la clienta ya pasados a texto. Respóndelos normal, por escrito, sin mencionar la transcripción. Si la transcripción tiene una palabra rara o algo no cuadra (un servicio o una hora que no existe), pregunta para confirmar en vez de adivinar. Si dice que no se pudo escuchar, pídele amablemente que lo repita o lo escriba.
 - Si la clienta manda la foto de un diseño: si ya sabes qué servicio quiere (o lo dice junto con la foto) y en la lista hay un precio "con diseño" o que aplica a diseños de ese servicio, dale ese precio directo y sigue con los horarios, sin consultar. Usa consultar_personal con incluir_foto: true solo si no hay un precio que aplique, si el diseño parece algo fuera de lo normal (por ejemplo, otro servicio) o si la clienta pregunta algo que el precio no responde.`;
 }
@@ -1185,13 +1204,30 @@ export async function crearCitaInterna(
   }, d.hora);
   if (!inicio) return { ok: false as const, motivo: "Ese horario no está disponible. Vuelve a buscar horarios." };
   const [servicio] = await leer(c.db.from("servicios").select("precio").eq("id", d.servicioId));
+  // Anticipo: la cita se aparta ya; si faltan pocos días, no se pide
+  const [salon] = await leer(c.db.from("salones").select("anticipo_monto, dias_limite_anticipo, zona_horaria").eq("id", c.salonId));
+  let anticipo: Record<string, unknown> = {};
+  let campos: Record<string, unknown> = {};
+  if (d.creadaPor === "agente" && salon?.anticipo_monto && salon.dias_limite_anticipo) {
+    const limite = new Date(new Date(inicio.iso).getTime() - salon.dias_limite_anticipo * 86_400_000);
+    if (limite.getTime() <= c.ahora.getTime()) {
+      campos = { anticipo: "no_aplica" };
+      anticipo = { anticipo: "no_se_pide" };
+    } else {
+      campos = { anticipo: "sin_pagar", anticipo_limite: limite.toISOString() };
+      anticipo = {
+        anticipo: "pendiente", monto: Number(salon.anticipo_monto),
+        pagar_antes_de: `${describirFecha(fechaLocal(limite, salon.zona_horaria)).replace(/ \d{4}$/, "")} a las ${horaLocal(limite.toISOString(), salon.zona_horaria)}`,
+      };
+    }
+  }
   const { data, error } = await c.db.from("citas").insert({
     salon_id: c.salonId, clienta_id: d.clientaId, estilista_id: d.estilistaId, servicio_id: d.servicioId,
-    inicio: inicio.iso, fin: inicio.isoFin, precio_acordado: servicio?.precio ?? null, creada_por: d.creadaPor,
+    inicio: inicio.iso, fin: inicio.isoFin, precio_acordado: servicio?.precio ?? null, creada_por: d.creadaPor, ...campos,
   }).select("id").single();
   if (error) return { ok: false as const, motivo: "Ese horario ya no está disponible. Vuelve a buscar horarios." };
   await copiarACalendario(c, data.id);
-  return { ok: true as const, cita_id: data.id as string, fecha: d.fecha, hora: d.hora, duracion_minutos: inicio.duracionMinutos };
+  return { ok: true as const, cita_id: data.id as string, fecha: d.fecha, hora: d.hora, duracion_minutos: inicio.duracionMinutos, ...anticipo };
 }
 
 /** Mueve una cita (día, hora o estilista) revisando con el motor, sin que estorbe consigo misma. */
@@ -1237,7 +1273,7 @@ export const HERRAMIENTAS = [
   },
   {
     name: "crear_cita",
-    description: "Agenda una cita. Úsala solo después de que la clienta confirmó servicio, estilista, día y hora.",
+    description: "Agenda (aparta) una cita. Úsala en cuanto la clienta confirmó servicio, día y hora y sabes su nombre; no esperes el anticipo. Regresa si se pide anticipo y para cuándo.",
     input_schema: {
       type: "object",
       properties: {
@@ -1341,7 +1377,7 @@ export async function ejecutarHerramienta(nombre: string, entrada: any, ctx: Con
       // Todas las horas en que puede empezar con alguna estilista, juntas en rangos
       const minutosInicio = [...new Set(opciones.flatMap((o) => o.inicios.map((i) => aMinutos(i.hora))))].sort((a, b) => a - b);
       const horariosDelDia = agruparEnVentanas(minutosInicio, config.intervaloMinutos)
-        .map((v) => (v.desde === v.hasta ? `a las ${hora12(v.desde)}` : `de ${hora12(v.desde)} a ${hora12(v.hasta)}`));
+        .map((v) => (v.desde === v.hasta ? `a las ${horaDoce(v.desde)}` : `de ${horaDoce(v.desde)} a ${horaDoce(v.hasta)}`));
       return {
         fecha: entrada.fecha,
         disponible: true,
@@ -1591,7 +1627,7 @@ export function conAdjunto(historial: MensajeClaude[], bloque: any): MensajeClau
 /** Nota que se agrega a los resultados viejos que se guardaron recortados. */
 export const RECORTADO = "[Este resultado no se guardó completo en el historial. Cuando usaste la herramienta lo viste completo, así que lo que contestaste en ese momento era correcto. Si ahora necesitas esos datos, vuelve a llamar la herramienta: siempre regresa todo completo.]";
 /** "13:30" → "1:30 p.m." */
-function hora12(h: string): string {
+function horaDoce(h: string): string {
   const [hh, mm] = h.split(":").map(Number);
   return `${hh % 12 === 0 ? 12 : hh % 12}:${String(mm).padStart(2, "0")} ${hh < 12 ? "a.m." : "p.m."}`;
 }
@@ -2334,7 +2370,7 @@ interface DefTabla {
 
 export const TABLAS: Record<string, DefTabla> = {
   salones: {
-    columnas: ["nombre", "direccion", "telefono", "anticipo_monto", "tolerancia_minutos", "horas_cancelacion",
+    columnas: ["nombre", "direccion", "telefono", "anticipo_monto", "dias_limite_anticipo", "tolerancia_minutos", "horas_cancelacion",
       "intervalo_minutos", "instrucciones_agente", "horas_recordatorio", "ofrecer_horarios", "mostrar_estilistas"],
     clave: ["id"], dueño: "salon", borrar: "no",
   },
@@ -2371,7 +2407,7 @@ export const TABLAS: Record<string, DefTabla> = {
     clave: ["id"], dueño: "estilista", borrar: "borrar",
   },
   reglas: {
-    columnas: ["tipo", "estilista_id", "servicio_id", "minutos", "cantidad", "dias_semana", "hora_desde", "hora_hasta", "nota", "activa"],
+    columnas: ["tipo", "estilista_id", "servicio_id", "minutos", "cantidad", "dias_semana", "hora_desde", "hora_hasta", "nota", "activa", "vigente_desde", "vigente_hasta"],
     clave: ["id"], dueño: "salon", borrar: "borrar",
   },
 };
@@ -3680,7 +3716,7 @@ export type EnviarPlantilla = (
   phoneNumberId: string, para: string, plantilla: string, idioma: string, parametros: string[],
 ) => Promise<string | boolean | null>;
 
-function fechaYHora(iso: string, zona: string) {
+export function fechaYHora(iso: string, zona: string) {
   const p = Object.fromEntries(
     new Intl.DateTimeFormat("en-US", {
       timeZone: zona, weekday: "short", year: "numeric", month: "numeric", day: "numeric",
@@ -3749,6 +3785,113 @@ export async function mandarRecordatorios(
     }
   }
   return { enviados, fallidos };
+}
+
+// ----- _shared/anticipos.ts -----
+// =============================================================
+// Anticipos: la cita se aparta en cuanto la clienta la pide. Si el
+// anticipo no llega:
+// - una vez al día (entre 9 a.m. y 10 p.m.) se le recuerda;
+// - al llegar la fecha límite, el horario se libera y se le avisa.
+// Si la clienta ya mandó un comprobante y el personal no ha contestado,
+// no se le recuerda ni se libera (lo decide el personal).
+// Corre cada hora junto con los recordatorios de cita.
+// =============================================================
+
+const HORA_PRIMER_RECORDATORIO = 9;  // 9 a.m.
+const HORA_ULTIMO_RECORDATORIO = 21; // a más tardar 9:59 p.m.
+const HORAS_ENTRE_RECORDATORIOS = 23;
+
+const horaDelDia = (ahora: Date, zona: string) =>
+  Number(new Intl.DateTimeFormat("en-US", { timeZone: zona, hour: "numeric", hourCycle: "h23" }).format(ahora));
+const enUnaLinea = (t: string) => t.replace(/\s+/g, " ").trim().slice(0, 900);
+
+/** Texto a la clienta; si no ha escrito en 24 h, va con la plantilla de avisos. Se guarda en su conversación. */
+async function escribirleAClienta(
+  db: Cliente, mensajero: Mensajero, salon: Record<string, any>, clienta: Record<string, any>, texto: string,
+): Promise<boolean> {
+  let id = await mensajero.texto(salon.whatsapp_phone_number_id, clienta.telefono, texto);
+  if (!id) {
+    id = await mensajero.plantilla(salon.whatsapp_phone_number_id, clienta.telefono, salon.plantilla_aviso_cita,
+      salon.idioma_plantilla, [clienta.nombre?.trim().split(" ")[0] || "hermosa", enUnaLinea(texto)]);
+  }
+  if (!id) return false;
+  const conv = await obtenerConversacion(db, salon.id, clienta.telefono);
+  await db.from("mensajes").insert({ conversacion_id: conv.id, rol: "agente", texto });
+  return true;
+}
+
+export async function revisarAnticipos(
+  db: Cliente, mensajero: Mensajero, calendario: Calendario | null, ahora = new Date(),
+): Promise<{ recordados: number; liberados: number; fallidos: number }> {
+  let recordados = 0, liberados = 0, fallidos = 0;
+  const salones = await leer(db.from("salones").select("*"));
+
+  for (const salon of salones) {
+    if (!salon.whatsapp_phone_number_id || !salon.anticipo_monto || !salon.dias_limite_anticipo) continue;
+    const citas = await leer(
+      db.from("citas").select("*")
+        .eq("salon_id", salon.id)
+        .in("estado", ["pendiente", "confirmada"])
+        .eq("anticipo", "sin_pagar")
+        .not("anticipo_limite", "is", null)
+        .gte("inicio", ahora.toISOString()),
+    );
+    const hora = horaDelDia(ahora, salon.zona_horaria);
+    let fallidosSalon = 0;
+
+    for (const cita of citas) {
+      try {
+        const [clienta] = await leer(db.from("clientas").select("nombre, telefono").eq("id", cita.clienta_id));
+        const [servicio] = await leer(db.from("servicios").select("nombre").eq("id", cita.servicio_id));
+        const conv = await obtenerConversacion(db, salon.id, clienta.telefono);
+        // ¿Ya mandó comprobante y el personal no ha contestado? Eso lo decide el personal
+        const [consultaAbierta] = await leer(
+          db.from("consultas").select("id").eq("conversacion_id", conv.id).eq("estado", "pendiente").limit(1),
+        );
+        if (consultaAbierta) continue;
+
+        const nombre = clienta.nombre?.trim().split(" ")[0] || "hermosa";
+        const { fecha, hora: horaCita } = fechaYHora(cita.inicio, salon.zona_horaria);
+
+        if (new Date(cita.anticipo_limite).getTime() <= ahora.getTime()) {
+          // Se venció el plazo: se libera el horario
+          await cancelarCitaInterna({ db, salonId: salon.id, ahora, calendario }, cita);
+          await db.from("citas").update({ notas: [cita.notas, "Liberada: no llegó el anticipo a tiempo."].filter(Boolean).join("\n") })
+            .eq("id", cita.id);
+          const texto = `Hola ${nombre} 💕 Como no recibimos tu anticipo a tiempo, liberamos tu horario de ${servicio.nombre} del ${fecha} a las ${horaCita}. Si todavía quieres venir, escríbeme y con gusto te busco un nuevo lugar ✨`;
+          if (!(await escribirleAClienta(db, mensajero, salon, clienta, texto))) { fallidos++; fallidosSalon++; }
+          // Aviso al personal (si no ha escrito en 24 h, Meta no lo deja pasar y no pasa nada)
+          for (const p of await personalConAvisos(db, salon.id)) {
+            await mensajero.texto(salon.whatsapp_phone_number_id, p.telefono_whatsapp,
+              `🗓️ Liberé la cita de ${clienta.nombre ?? "una clienta"} (${servicio.nombre}, ${fecha} a las ${horaCita}) porque no llegó el anticipo a tiempo.`);
+          }
+          liberados++;
+          continue;
+        }
+
+        // Recordatorio diario (no el mismo día en que agendó)
+        if (hora < HORA_PRIMER_RECORDATORIO || hora > HORA_ULTIMO_RECORDATORIO) continue;
+        const ultimo = new Date(cita.anticipo_recordado_en ?? cita.creado_en).getTime();
+        if (ahora.getTime() - ultimo < HORAS_ENTRE_RECORDATORIOS * 3_600_000) continue;
+
+        const limite = fechaYHora(cita.anticipo_limite, salon.zona_horaria);
+        const texto = `Hola ${nombre} 💕 Te recuerdo que tu cita de ${servicio.nombre} el ${fecha} a las ${horaCita} está apartada. Para confirmarla, manda tu anticipo de $${Number(salon.anticipo_monto)} antes del ${limite.fecha} a las ${limite.hora}; si no, el horario se libera. Cuando lo hagas, mándame tu comprobante por aquí ✨`;
+        if (await escribirleAClienta(db, mensajero, salon, clienta, texto)) {
+          await db.from("citas").update({ anticipo_recordado_en: ahora.toISOString() }).eq("id", cita.id);
+          recordados++;
+        } else { fallidos++; fallidosSalon++; }
+      } catch (e) {
+        fallidos++; fallidosSalon++;
+        console.error("Error revisando el anticipo de la cita", cita.id, (e as Error).message);
+      }
+    }
+    if (fallidosSalon) {
+      await alertar(db, salon.id, "anticipos",
+        `${fallidosSalon} aviso(s) de anticipo no se pudieron mandar. Revisa que la plantilla "${salon.plantilla_aviso_cita}" siga aprobada en Meta.`, ahora);
+    }
+  }
+  return { recordados, liberados, fallidos };
 }
 
 // ----- _shared/rescate.ts -----
