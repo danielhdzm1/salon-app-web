@@ -1347,6 +1347,22 @@ export async function ejecutarHerramienta(nombre: string, entrada: any, ctx: Con
   switch (nombre) {
     case "buscar_horarios": {
       if (!fechaValida(entrada.fecha)) return { error: "Fecha inválida, usa YYYY-MM-DD" };
+      // Nunca se busca en días que ya pasaron (a veces el modelo toma una fecha vieja del historial)
+      if (ctx.ahora) {
+        const [s0] = await leer(db.from("salones").select("zona_horaria").eq("id", salonId));
+        const hoy = fechaLocal(ctx.ahora, s0?.zona_horaria ?? "America/Mexico_City");
+        if (entrada.fecha < hoy) {
+          const desfase = (Date.parse(hoy) - Date.parse(entrada.fecha)) / 86_400_000;
+          const avisoPasado = `Pediste desde el ${entrada.fecha}, pero ese día ya pasó: hoy es ${describirFecha(hoy)}. Busqué desde hoy.`;
+          if (!entrada.hasta || entrada.hasta === entrada.fecha) {
+            return { fecha: entrada.fecha, disponible: false, nota: `Ese día ya pasó: hoy es ${describirFecha(hoy)}. Busca a partir de hoy.` };
+          }
+          // Se recorre todo el rango para empezar hoy, con el mismo número de días
+          const hastaNuevo = new Date(Date.parse(entrada.hasta) + desfase * 86_400_000).toISOString().slice(0, 10);
+          const r = await ejecutarHerramienta("buscar_horarios", { ...entrada, fecha: hoy, hasta: hastaNuevo }, ctx);
+          return { aviso: avisoPasado, ...(r as Record<string, unknown>) };
+        }
+      }
       if (entrada.hasta && entrada.hasta !== entrada.fecha) {
         // Varios días en una sola llamada (para ofrecer opciones de las próximas semanas)
         if (!fechaValida(entrada.hasta) || entrada.hasta < entrada.fecha) return { error: "'hasta' inválido, usa YYYY-MM-DD" };
