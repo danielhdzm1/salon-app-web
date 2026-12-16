@@ -753,9 +753,33 @@ export function historialConHerramientas(
   return h;
 }
 
+/**
+ * Marca de fecha cada vez que cambia el día en la plática. No se quita nada del historial:
+ * solo sirve para que el agente sepa cuándo se dijo cada cosa (si no, retoma días que ya pasaron).
+ */
+export function separarConversaciones<T extends { rol: string; texto: string; creado_en?: string | null }>(
+  filas: T[], zona = "America/Mexico_City",
+): (T | { rol: string; texto: string })[] {
+  const salida: (T | { rol: string; texto: string })[] = [];
+  let diaAnterior: string | null = null;
+  for (const f of filas) {
+    const dia = f.creado_en ? fechaLocal(new Date(f.creado_en), zona) : null;
+    if (dia && diaAnterior && dia !== diaAnterior) {
+      salida.push({
+        rol: "sistema",
+        texto: `Los mensajes de aquí en adelante son del ${describirFecha(dia)}. Lo de arriba se habló otro día: si ahí se mencionan fechas u horarios, revisa si ya pasaron y vuelve a buscar en la agenda antes de ofrecer algo.`,
+      });
+    }
+    salida.push(f);
+    if (dia) diaAnterior = dia;
+  }
+  return salida;
+}
+
 export function armarHistorial(
-  filas: { rol: string; texto: string; herramientas?: UsoHerramienta[] | null }[],
+  filasOriginales: { rol: string; texto: string; herramientas?: UsoHerramienta[] | null; creado_en?: string | null }[],
 ): MensajeClaude[] {
+  const filas = separarConversaciones(filasOriginales);
   // Los mensajes del personal van como notas internas del lado "user" (la clienta no los ve)
   return historialConHerramientas(filas, "agente", (f) =>
     f.rol === "persona" ? `[Mensaje interno del personal] ${f.texto}`
