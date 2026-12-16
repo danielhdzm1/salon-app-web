@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Conectar WhatsApp · Salon App</title>
+<style>
+  :root { --rosa: #be3c6e; --fondo: #fff0f6; --texto: #2b2326; }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--fondo);
+         font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: var(--texto); padding: 24px; }
+  main { background: #fff; max-width: 440px; width: 100%; border-radius: 20px; padding: 32px 28px;
+         box-shadow: 0 10px 30px rgba(190, 60, 110, .12); text-align: center; }
+  .logo { width: 64px; height: 64px; border-radius: 16px; background: var(--rosa); color: #fff; display: grid;
+          place-items: center; font-weight: 800; font-size: 24px; margin: 0 auto 16px; }
+  h1 { font-size: 22px; margin: 0 0 8px; }
+  p { line-height: 1.5; margin: 0 0 16px; color: #5a4a50; }
+  ol { text-align: left; padding-left: 20px; margin: 0 0 24px; color: #5a4a50; line-height: 1.6; }
+  button { width: 100%; border: 0; border-radius: 12px; padding: 14px 18px; font-size: 16px; font-weight: 600;
+           background: #1877f2; color: #fff; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  #estado { margin-top: 18px; font-weight: 600; min-height: 1.5em; }
+  .ok { color: #1a7f37; } .error { color: #c62828; }
+</style>
+</head>
+<body>
+<main>
+  <div class="logo">SA</div>
+  <h1>Conecta tu WhatsApp Business</h1>
+  <p>Así el asistente podrá contestar a tus clientas desde tu número. Tú sigues usando tu app de WhatsApp Business como siempre.</p>
+  <ol>
+    <li>Dale clic al botón y entra con tu Facebook.</li>
+    <li>Elige <b>conectar tu app de WhatsApp Business existente</b> y escribe tu número.</li>
+    <li>Abre WhatsApp Business en tu celular y acepta con el código QR que te aparece.</li>
+  </ol>
+  <button id="boton" disabled>Cargando…</button>
+  <div id="estado"></div>
+</main>
+
+<script>
+  // ---- Datos de la app (no son secretos) ----
+  const APP_ID = "1165738469270355";
+  const CONFIG_ID = "PON_AQUI_EL_CONFIG_ID";
+  const FUNCION = "https://uucbalcelihiezvkarqc.supabase.co/functions/v1/conectar";
+  const VERSION = "v25.0";
+
+  const codigo = new URLSearchParams(location.search).get("c") || "";
+  const boton = document.getElementById("boton");
+  const estado = document.getElementById("estado");
+  const mostrar = (texto, clase = "") => { estado.textContent = texto; estado.className = clase; };
+
+  // Lo que manda la ventana de Meta al terminar (cuenta y número)
+  let sesion = null;
+  window.addEventListener("message", (event) => {
+    if (!event.origin.endsWith("facebook.com")) return;
+    try {
+      const datos = JSON.parse(event.data);
+      if (datos.type !== "WA_EMBEDDED_SIGNUP") return;
+      if (String(datos.event).startsWith("FINISH")) sesion = datos.data || {};
+      else if (datos.event === "CANCEL") mostrar("No se terminó la conexión. Puedes intentarlo otra vez.", "error");
+    } catch (_) { /* otros mensajes de Facebook */ }
+  });
+
+  const esperar = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  async function terminar(code) {
+    mostrar("Conectando…");
+    for (let i = 0; i < 20 && !sesion; i++) await esperar(150); // a veces llega un poco después
+    try {
+      const r = await fetch(FUNCION, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ codigo, code, waba_id: sesion?.waba_id, phone_number_id: sesion?.phone_number_id }),
+      });
+      const res = await r.json();
+      if (res.ok) {
+        mostrar(`¡Listo! Tu número ${res.numero} ya está conectado. Ya puedes cerrar esta página.`, "ok");
+        boton.style.display = "none";
+      } else {
+        mostrar(res.error || "No se pudo conectar.", "error");
+        boton.disabled = false;
+      }
+    } catch (_) {
+      mostrar("No se pudo conectar. Revisa tu internet e inténtalo de nuevo.", "error");
+      boton.disabled = false;
+    }
+  }
+
+  window.fbAsyncInit = function () {
+    FB.init({ appId: APP_ID, autoLogAppEvents: true, xfbml: true, version: VERSION });
+    if (!codigo) { boton.textContent = "Enlace incompleto"; mostrar("Pide tu enlace de conexión.", "error"); return; }
+    boton.textContent = "Conectar mi WhatsApp Business";
+    boton.disabled = false;
+  };
+
+  boton.addEventListener("click", () => {
+    boton.disabled = true;
+    mostrar("");
+    sesion = null;
+    FB.login((respuesta) => {
+      const code = respuesta?.authResponse?.code;
+      if (code) terminar(code);
+      else { mostrar("No se terminó la conexión. Puedes intentarlo otra vez.", "error"); boton.disabled = false; }
+    }, {
+      config_id: CONFIG_ID,
+      response_type: "code",
+      override_default_response_type: true,
+      extras: { setup: {}, featureType: "whatsapp_business_app_onboarding", sessionInfoVersion: "3" },
+    });
+  });
+</script>
+<script async defer crossorigin="anonymous" src="https://connect.facebook.net/es_LA/sdk.js"></script>
+</body>
+</html>
